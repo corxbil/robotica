@@ -64,6 +64,9 @@ class JointSubscriber(Node):
             if name not in self.arm_joints:
                 continue
 
+            delta_time = None
+            acceleration = None
+
             if name in self.previous_velocities:
                 previous_velocity = self.previous_velocities[name]
                 previous_time = self.previous_timestamps[name]
@@ -72,7 +75,11 @@ class JointSubscriber(Node):
 
                 if delta_time > 0:
                     acceleration = (velocity - previous_velocity) / delta_time
-                    self.joint_accelerations[name] = acceleration
+
+            if acceleration is not None:
+                self.joint_accelerations[name] = acceleration
+            else:
+                self.joint_accelerations.pop(name, None)
 
             self.joint_positions[name] = position
             self.joint_velocities[name] = velocity
@@ -88,7 +95,8 @@ class JointSubscriber(Node):
                     name,
                     position,
                     velocity,
-                    acceleration if acceleration is not None else ""
+                    acceleration if acceleration is not None else "",
+                    delta_time if delta_time is not None and delta_time > 0 else ""
                 ])
 
     def update_display(self) -> None:
@@ -144,7 +152,8 @@ class JointSubscriber(Node):
             "joint_name",
             "position_rad",
             "velocity_rad_s",
-            "acceleration_rad_s2"
+            "acceleration_rad_s2",
+            "delta_time_s"
         ])
 
         self.previous_velocities.clear()
