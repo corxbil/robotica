@@ -1,5 +1,6 @@
 
 import rclpy
+from math import cos, sin, pi
 from rclpy.node import Node
 from rclpy.action import ActionClient
 
@@ -64,6 +65,10 @@ class TrajectoryController(Node):
 
         self.start_linear_client = self.create_client(
             Trigger, '/start_linear_recording'
+        )
+
+        self.start_circular_client = self.create_client(
+            Trigger, '/start_circular_recording'
         )
 
     def joint_callback(self, msg: JointState) -> None:
@@ -142,14 +147,13 @@ class TrajectoryController(Node):
         return success
 
 
-    def execute_linear_trajectory(self) -> bool:
+    def execute_linear_trajectory(self, circular: bool = False) -> bool:
 
         from rclpy.time import Time
 
         reference_frame = "world"
         end_effector = "wrist_3_link"
 
-        # Esperamos a disponer de la transformación actual del robot.
         self.get_logger().info("Esperando posición del efector final...")
 
         while not self.tf_buffer.can_transform(
@@ -183,25 +187,44 @@ class TrajectoryController(Node):
             })
         )
 
-        target_pose = Pose()
-        target_pose.position.x = initial_pose.position.x
-        target_pose.position.y = initial_pose.position.y
-        target_pose.position.z = initial_pose.position.z - 0.01
-        target_pose.orientation = initial_pose.orientation
+        waypoints = [initial_pose]
+
+        if circular:
+            radius = 0.02
+            num_points = 16
+            center_x = initial_pose.position.x - radius
+            center_y = initial_pose.position.y
+
+            for i in range(1, num_points + 1):
+                angle = (pi / 2) * i / num_points
+                pose = Pose()
+                pose.position.x = center_x + radius * cos(angle)
+                pose.position.y = center_y + radius * sin(angle)
+                pose.position.z = initial_pose.position.z
+                pose.orientation = initial_pose.orientation
+                waypoints.append(pose)
+        else:
+            target_pose = Pose()
+            target_pose.position.x = initial_pose.position.x
+            target_pose.position.y = initial_pose.position.y
+            target_pose.position.z = initial_pose.position.z - 0.01
+            target_pose.orientation = initial_pose.orientation
+            waypoints.append(target_pose)
 
         request = GetCartesianPath.Request()
         request.header.frame_id = reference_frame
         request.start_state.is_diff = True
         request.group_name = "robot"
         request.link_name = end_effector
-        request.waypoints = [initial_pose, target_pose]
+        request.waypoints = waypoints
         request.max_step = 0.005
         request.jump_threshold = 0.0
         request.avoid_collisions = True
         request.max_velocity_scaling_factor = 0.1
         request.max_acceleration_scaling_factor = 0.1
 
-        self.get_logger().info("Calculando trayectoria lineal...")
+        trajectory_label = "Circular" if circular else "Lineal"
+        self.get_logger().info(f"Calculando trayectoria {trajectory_label}...")
 
         if not self.cartesian_client.wait_for_service(timeout_sec=5.0):
             self.get_logger().error("Servicio cartesiano no disponible.")
@@ -228,7 +251,7 @@ class TrajectoryController(Node):
 
         if response.fraction < 0.999:
             self.get_logger().error(
-                "No se pudo planificar la trayectoria Lineal completa."
+                f"No se pudo planificar la trayectoria {trajectory_label} completa."
             )
             return False
 
@@ -239,14 +262,14 @@ class TrajectoryController(Node):
             self.get_logger().error("Servidor de ejecución no disponible.")
             return False
 
-        self.get_logger().info("Ejecutando trayectoria Lineal...")
+        self.get_logger().info(f"Ejecutando trayectoria {trajectory_label}...")
 
         future = self.execute_client.send_goal_async(goal)
         rclpy.spin_until_future_complete(self, future)
         goal_handle = future.result()
 
         if goal_handle is None or not goal_handle.accepted:
-            self.get_logger().error("Trayectoria Lineal rechazada.")
+            self.get_logger().error(f"Trayectoria {trajectory_label} rechazada.")
             return False
 
         result_future = goal_handle.get_result_async()
@@ -259,9 +282,9 @@ class TrajectoryController(Node):
         )
 
         if success:
-            self.get_logger().info("Trayectoria Lineal completada.")
+            self.get_logger().info(f"Trayectoria {trajectory_label} completada.")
         else:
-            self.get_logger().error("Error ejecutando trayectoria Lineal.")
+            self.get_logger().error(f"Error ejecutando trayectoria {trajectory_label}.")
 
         return success
 
@@ -271,6 +294,8 @@ class TrajectoryController(Node):
             client = self.stop_client
         elif trajectory_type == "lineal":
             client = self.start_linear_client
+        elif trajectory_type == "circular":
+            client = self.start_circular_client
         else:
             client = self.start_client
 
@@ -302,15 +327,15 @@ def main(args=None) -> None:
 
     movements = {
         "joint": node.execute_joint_trajectory,
-        "lineal": node.execute_linear_trajectory
+        "lineal": node.execute_linear_trajectory,
+        "circular": lambda: node.execute_linear_trajectory(circular=True)
     }
 
     try:
         if trajectory_type not in movements:
             node.get_logger().error("Tipo de trayectoria no válido.")
             return
-        if trajectory_type == "lineal":
-            from math import pi
+        if trajectory_type in ("lineal", "circular"):
 
             initial_joints = [
                 0.0,
@@ -322,7 +347,7 @@ def main(args=None) -> None:
             ]
 
             node.get_logger().info(
-                "Preparando posición inicial para trayectoria Lineal..."
+                f"Preparando posición inicial para trayectoria {trajectory_type}..."
             )
 
             if not node.execute_joint_trajectory(initial_joints):

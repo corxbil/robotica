@@ -58,6 +58,12 @@ class JointSubscriber(Node):
             self.handle_start_linear_recording
         )
 
+        self.circular_service = self.create_service(
+            Trigger,
+            'start_circular_recording',
+            self.handle_start_circular_recording
+        )
+
         print("\033[?25l", end="", flush=True)
     
     def handle_start_linear_recording(self, request: Trigger.Request, response: Trigger.Response) -> Trigger.Response:
@@ -229,6 +235,23 @@ class JointSubscriber(Node):
 
         response.success = True
         response.message = "Grabación detenida."
+        return response
+
+    def handle_start_circular_recording(
+        self,
+        request: Trigger.Request,
+        response: Trigger.Response
+    ) -> Trigger.Response:
+
+        if self.is_recording:
+            response.success = False
+            response.message = "Ya hay una grabación activa."
+            return response
+
+        self.start_recording("circular")
+
+        response.success = True
+        response.message = "Grabación Circular iniciada."
         return response
 def main(args=None) -> None:
 
