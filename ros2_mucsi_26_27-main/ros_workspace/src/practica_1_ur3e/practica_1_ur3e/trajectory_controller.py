@@ -4,10 +4,12 @@ from rclpy.node import Node
 from rclpy.action import ActionClient
 
 from sensor_msgs.msg import JointState
-from moveit_msgs.action import MoveGroup
+from moveit_msgs.action import MoveGroup, ExecuteTrajectory
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes
+from moveit_msgs.srv import GetCartesianPath
 from std_srvs.srv import Trigger
-
+from geometry_msgs.msg import Pose
+from tf2_ros import Buffer, TransformListener
 
 class TrajectoryController(Node):
 
@@ -38,6 +40,20 @@ class TrajectoryController(Node):
             "move_action"
         )
 
+        self.cartesian_client = self.create_client(
+            GetCartesianPath,
+            "compute_cartesian_path"
+        )
+
+        self.execute_client = ActionClient(
+            self,
+            ExecuteTrajectory,
+            "execute_trajectory"
+        )
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
         self.start_client = self.create_client(
             Trigger, '/start_joint_recording'
         )
@@ -46,23 +62,27 @@ class TrajectoryController(Node):
             Trigger, '/stop_recording'
         )
 
+        self.start_linear_client = self.create_client(
+            Trigger, '/start_linear_recording'
+        )
+
     def joint_callback(self, msg: JointState) -> None:
         for name, position in zip(msg.name, msg.position):
             if name in self.JOINT_NAMES:
                 self.positions[name] = position
 
-    def execute_joint_trajectory(self) -> bool:
+    def execute_joint_trajectory(self, target_joints: list[float] | None = None) -> bool:
 
         self.get_logger().info("Esperando posiciones del robot...")
 
         while not all(name in self.positions for name in self.JOINT_NAMES):
             rclpy.spin_once(self, timeout_sec=0.1)
 
-        # Partimos de la configuración actual del robot.
-        target = [self.positions[name] for name in self.JOINT_NAMES]
-
-        # Modificamos ligeramente la articulación de la base.
-        target[0] += 0.15
+        if target_joints is None:
+            target = [self.positions[name] for name in self.JOINT_NAMES]
+            target[0] += 0.15
+        else:
+            target = target_joints
 
         constraints = Constraints()
 
@@ -120,9 +140,139 @@ class TrajectoryController(Node):
             self.get_logger().error("No se pudo completar la trayectoria.")
 
         return success
-    def set_recording(self, start: bool) -> bool:
 
-        client = self.start_client if start else self.stop_client
+
+    def execute_linear_trajectory(self) -> bool:
+
+        from rclpy.time import Time
+
+        reference_frame = "world"
+        end_effector = "wrist_3_link"
+
+        # Esperamos a disponer de la transformación actual del robot.
+        self.get_logger().info("Esperando posición del efector final...")
+
+        while not self.tf_buffer.can_transform(
+            reference_frame, end_effector, Time()
+        ):
+            rclpy.spin_once(self, timeout_sec=0.1)
+
+        transform = self.tf_buffer.lookup_transform(
+            reference_frame, end_effector, Time()
+        )
+
+        initial_pose = Pose()
+        initial_pose.position.x = transform.transform.translation.x
+        initial_pose.position.y = transform.transform.translation.y
+        initial_pose.position.z = transform.transform.translation.z
+        initial_pose.orientation = transform.transform.rotation
+
+        self.get_logger().info(
+            f"Posición inicial del efector: "
+            f"X={initial_pose.position.x:.4f}, "
+            f"Y={initial_pose.position.y:.4f}, "
+            f"Z={initial_pose.position.z:.4f}"
+        )
+
+        self.get_logger().info(
+            "Posiciones articulares actuales: "
+            + str({
+                name: round(self.positions[name], 4)
+                for name in self.JOINT_NAMES
+                if name in self.positions
+            })
+        )
+
+        target_pose = Pose()
+        target_pose.position.x = initial_pose.position.x
+        target_pose.position.y = initial_pose.position.y
+        target_pose.position.z = initial_pose.position.z - 0.01
+        target_pose.orientation = initial_pose.orientation
+
+        request = GetCartesianPath.Request()
+        request.header.frame_id = reference_frame
+        request.start_state.is_diff = True
+        request.group_name = "robot"
+        request.link_name = end_effector
+        request.waypoints = [initial_pose, target_pose]
+        request.max_step = 0.005
+        request.jump_threshold = 0.0
+        request.avoid_collisions = True
+        request.max_velocity_scaling_factor = 0.1
+        request.max_acceleration_scaling_factor = 0.1
+
+        self.get_logger().info("Calculando trayectoria lineal...")
+
+        if not self.cartesian_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error("Servicio cartesiano no disponible.")
+            return False
+
+        future = self.cartesian_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future)
+
+        response = future.result()
+
+        if response is None:
+            self.get_logger().error(
+                "No se ha recibido respuesta de MoveIt."
+            )
+            return False
+
+        self.get_logger().info(
+            f"Fracción de trayectoria calculada: {response.fraction:.4f}"
+        )
+
+        self.get_logger().info(
+            f"Código de error MoveIt: {response.error_code.val}"
+        )
+
+        if response.fraction < 0.999:
+            self.get_logger().error(
+                "No se pudo planificar la trayectoria Lineal completa."
+            )
+            return False
+
+        goal = ExecuteTrajectory.Goal()
+        goal.trajectory = response.solution
+
+        if not self.execute_client.wait_for_server(timeout_sec=5.0):
+            self.get_logger().error("Servidor de ejecución no disponible.")
+            return False
+
+        self.get_logger().info("Ejecutando trayectoria Lineal...")
+
+        future = self.execute_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future)
+        goal_handle = future.result()
+
+        if goal_handle is None or not goal_handle.accepted:
+            self.get_logger().error("Trayectoria Lineal rechazada.")
+            return False
+
+        result_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result_future)
+        result = result_future.result()
+
+        success = (
+            result is not None
+            and result.result.error_code.val == MoveItErrorCodes.SUCCESS
+        )
+
+        if success:
+            self.get_logger().info("Trayectoria Lineal completada.")
+        else:
+            self.get_logger().error("Error ejecutando trayectoria Lineal.")
+
+        return success
+
+    def set_recording(self, start: bool, trajectory_type: str = "joint") -> bool:
+
+        if not start:
+            client = self.stop_client
+        elif trajectory_type == "lineal":
+            client = self.start_linear_client
+        else:
+            client = self.start_client
 
         if not client.wait_for_service(timeout_sec=5.0):
             self.get_logger().error("Servicio de grabación no disponible.")
@@ -145,10 +295,45 @@ def main(args=None) -> None:
     rclpy.init(args=args)
     node = TrajectoryController()
 
+    node.declare_parameter("trajectory_type", "joint")
+    trajectory_type = (
+        node.get_parameter("trajectory_type").value
+    )
+
+    movements = {
+        "joint": node.execute_joint_trajectory,
+        "lineal": node.execute_linear_trajectory
+    }
+
     try:
-        if node.set_recording(True):
+        if trajectory_type not in movements:
+            node.get_logger().error("Tipo de trayectoria no válido.")
+            return
+        if trajectory_type == "lineal":
+            from math import pi
+
+            initial_joints = [
+                0.0,
+                -pi / 2,
+                -pi / 2,
+                -pi / 2,
+                pi / 2,
+                0.0
+            ]
+
+            node.get_logger().info(
+                "Preparando posición inicial para trayectoria Lineal..."
+            )
+
+            if not node.execute_joint_trajectory(initial_joints):
+                node.get_logger().error(
+                    "No se pudo alcanzar la posición inicial."
+                )
+                return
+
+        if node.set_recording(True, trajectory_type):
             try:
-                node.execute_joint_trajectory()
+                movements[trajectory_type]()
             finally:
                 node.set_recording(False)
 

@@ -52,7 +52,26 @@ class JointSubscriber(Node):
             self.handle_stop_recording
         )
 
+        self.linear_service = self.create_service(
+            Trigger,
+            'start_linear_recording',
+            self.handle_start_linear_recording
+        )
+
         print("\033[?25l", end="", flush=True)
+    
+    def handle_start_linear_recording(self, request: Trigger.Request, response: Trigger.Response) -> Trigger.Response:
+
+        if self.is_recording:
+            response.success = False
+            response.message = "Ya hay una grabación activa."
+            return response
+
+        self.start_recording("lineal")
+
+        response.success = True
+        response.message = "Grabación Lineal iniciada."
+        return response
 
     def joint_callback(self, msg: JointState) -> None:
        
