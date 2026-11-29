@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-
+from std_srvs.srv import Trigger
 
 class JointSubscriber(Node):
 
@@ -39,6 +39,18 @@ class JointSubscriber(Node):
         self.csv_writer = None
 
         self.display_timer = self.create_timer(0.2, self.update_display)
+
+        self.start_service = self.create_service(
+            Trigger,
+            'start_joint_recording',
+            self.handle_start_recording
+        )
+
+        self.stop_service = self.create_service(
+            Trigger,
+            'stop_recording',
+            self.handle_stop_recording
+        )
 
         print("\033[?25l", end="", flush=True)
 
@@ -153,7 +165,43 @@ class JointSubscriber(Node):
 
         self.csv_file = None
         self.csv_writer = None
+        
+    def handle_start_recording(
+        self,
+        request: Trigger.Request,
+        response: Trigger.Response
+    ) -> Trigger.Response:
+        """Atiende una solicitud para iniciar la grabación Joint."""
 
+        if self.is_recording:
+            response.success = False
+            response.message = "Ya hay una grabación activa."
+            return response
+
+        self.start_recording("joint")
+
+        response.success = True
+        response.message = "Grabación Joint iniciada."
+        return response
+
+
+    def handle_stop_recording(
+        self,
+        request: Trigger.Request,
+        response: Trigger.Response
+    ) -> Trigger.Response:
+        """Atiende una solicitud para detener la grabación."""
+
+        if not self.is_recording:
+            response.success = False
+            response.message = "No hay ninguna grabación activa."
+            return response
+
+        self.stop_recording()
+
+        response.success = True
+        response.message = "Grabación detenida."
+        return response
 def main(args=None) -> None:
 
     rclpy.init(args=args)

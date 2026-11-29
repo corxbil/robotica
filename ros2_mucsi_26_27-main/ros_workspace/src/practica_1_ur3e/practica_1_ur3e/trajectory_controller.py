@@ -6,9 +6,10 @@ from rclpy.action import ActionClient
 from sensor_msgs.msg import JointState
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes
+from std_srvs.srv import Trigger
 
 
-class TrajectoryController(Node):"
+class TrajectoryController(Node):
 
     JOINT_NAMES = [
         "shoulder_pan_joint",
@@ -35,6 +36,14 @@ class TrajectoryController(Node):"
             self,
             MoveGroup,
             "move_action"
+        )
+
+        self.start_client = self.create_client(
+            Trigger, '/start_joint_recording'
+        )
+
+        self.stop_client = self.create_client(
+            Trigger, '/stop_recording'
         )
 
     def joint_callback(self, msg: JointState) -> None:
@@ -111,7 +120,25 @@ class TrajectoryController(Node):"
             self.get_logger().error("No se pudo completar la trayectoria.")
 
         return success
+    def set_recording(self, start: bool) -> bool:
 
+        client = self.start_client if start else self.stop_client
+
+        if not client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error("Servicio de grabación no disponible.")
+            return False
+
+        future = client.call_async(Trigger.Request())
+        rclpy.spin_until_future_complete(self, future)
+
+        response = future.result()
+
+        if response is None:
+            self.get_logger().error("No se recibió respuesta del servicio.")
+            return False
+
+        self.get_logger().info(response.message)
+        return response.success
 
 def main(args=None) -> None:
 
@@ -119,11 +146,18 @@ def main(args=None) -> None:
     node = TrajectoryController()
 
     try:
-        node.execute_joint_trajectory()
+        if node.set_recording(True):
+            try:
+                node.execute_joint_trajectory()
+            finally:
+                node.set_recording(False)
+
     except KeyboardInterrupt:
         pass
+
     finally:
         node.destroy_node()
+
         if rclpy.ok():
             rclpy.shutdown()
 
